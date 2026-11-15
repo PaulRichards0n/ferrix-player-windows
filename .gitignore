@@ -1,0 +1,13 @@
+target/
+dist/
+testdata/
+*.pdb
+*.log
+xtream-logins.txt
+store.json
+epg_cache.json
+**/data/
+.cargo-home/
+Thumbs.db
+desktop.ini
+.DS_Store
