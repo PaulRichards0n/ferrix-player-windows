@@ -17,8 +17,8 @@ No GUI toolkit, no JSON/XML crates, no runtime installer: a single ~535 KB
 - **Large XMLTV guides are no longer cut off at 40,000 programmes** — the limit
   is now 500,000, with streaming guide-cache reads/writes and a faster parser.
 - **Reliability fixes**: safer libVLC shutdown/reload, corrupt `store.json` is
-  backed up instead of overwritten, atomic Xtream login export, logo cache
-  entries reload after eviction, and external VLC windows are cleaned up.
+  backed up instead of overwritten, atomic settings writes, logo cache entries
+  reload after eviction, and external VLC windows are cleaned up.
 - **Hardening**: bounded gzip decompression and downloads, UTF-16 guide
   support, stricter URL/credential redaction, and parser fixes for XMLTV CDATA,
   tag/attribute boundaries and M3U attributes.
