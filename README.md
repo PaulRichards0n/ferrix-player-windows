@@ -98,29 +98,10 @@ If VLC is not found automatically, use **Sources → Locate VLC** and pick
 
 ### Xtream login details
 
-A successful Xtream login is written to `xtream-logins.txt` in the data
-directory, and the file is refreshed when a source is added or removed. It is a
-plain-text export of every Xtream account (server, username, password), meant for
-your own records:
-
-```ini
-[xtream 1]
-name=Provider
-server=http://example.com:8080
-username=alice
-password=secret
-id=xtream-...
-```
-
 The **Xtream server login** dialog is prefilled with the most recent account, so
-a reconnect is one click. The details are written **as soon as you press OK**,
-not only after the server answers — if the login cannot complete, they appear in
-an `[xtream unconfirmed]` section so they are not lost. The file is a convenience
-copy — the app manages the accounts through *Sources* (remove one there with
-**Delete**).
-
-The **Sources** header has a **Logins file** button that opens the export
-directly. Keep it private: it contains the password in clear text.
+a reconnect is one click. Accounts are managed through *Sources* (remove one
+there with **Delete**). Credentials stay in your local app profile and are only
+sent to your provider's server when you use that account.
 
 ### Keyboard / mouse
 
@@ -165,14 +146,13 @@ FerrixPlayer.exe [--data-dir <dir>] [--playlist <file.m3u>] [--epg <url-or-file>
 
 Defaults to `%APPDATA%\FerrixPlayer` (an existing legacy profile is reused
 automatically). Channels, sources, favourites, the guide cache,
-`xtream-logins.txt` and the log (`ferrix.log`) live there. If that
-folder cannot be written (locked profile, policy, sandbox), the app falls back to
-a `data` folder beside the executable and logs the switch; the **Logins file**
-button always opens the file actually in use.
+settings and the log (`ferrix.log`) live there. If that folder cannot be written
+(locked profile, policy, sandbox), the app falls back to a `data` folder beside
+the executable and logs the switch.
 
 > **Back up that `data` folder if the app uses it.** It is your live profile
-> (`store.json`, `epg_cache.json`, `xtream-logins.txt`), not an installer
-> artifact. Do not delete it when replacing the executable.
+> (`store.json`, `epg_cache.json`), not an installer artifact. Do not delete it
+> when replacing the executable.
 
 ## Building
 
@@ -201,8 +181,8 @@ follows a dependency-free design.
   cache naming, local media folder listing, GDI+ image decoding and drawing,
   store round-trip, corrupt-store backup, streaming/truncated guide cache,
   atomic file replacement, gzip round-trip and scratch-file cleanup, UTF-16
-  text decoding, `file://` decoding, Xtream login-file export). One network
-  test is `#[ignore]`d and runs with `cargo test -- --ignored`.
+  text decoding, `file://` decoding). One network test is `#[ignore]`d and runs
+  with `cargo test -- --ignored`.
 - Exercised on Windows 11 with VLC 3.0.24: M3U import, groups/favourites, XMLTV
   now/next + guide, **live muted preview with the channel guide underneath**, the
   built-in player **inside the main window** (only one top-level window; no
@@ -210,10 +190,9 @@ follows a dependency-free design.
   retry/fallback for a dead URL, native dialogs, dark title bar, and the **in-app
   help overlay** (Help button, F1, Esc).
 - Xtream login was exercised end-to-end against a local fake Xtream server over
-  HTTP: player_api.php login, categories, streams, a channel preview, the
-  **xtream-logins.txt export**, and the prefilled login dialog. A live provider
-  account was not available. Outbound HTTPS could not be tested in the build
-  sandbox; HTTP and local files work.
+  HTTP: player_api.php login, categories, streams, a channel preview, and the
+  prefilled login dialog. A live provider account was not available. Outbound
+  HTTPS could not be tested in the build sandbox; HTTP and local files work.
 - Real MPEG-TS/HLS playback depends on VLC and the box's codecs. The screenshots
   use a generated test card as the stream.
 
@@ -233,7 +212,6 @@ follows a dependency-free design.
 - No recording, timeshift, VOD or catch-up.
 - The Local files group lists media files directly inside the chosen folder;
   subfolders are not scanned.
-- The Xtream password is stored in the app's local JSON **and in
-  `xtream-logins.txt`**, both unencrypted. Delete the text file if you do not
-  want a plain-text copy.
+- Xtream credentials are stored unencrypted in the app's local profile
+  (`store.json` in the data folder). Keep that folder private.
 - 64-bit build: it needs the 64-bit `libvlc.dll`.
