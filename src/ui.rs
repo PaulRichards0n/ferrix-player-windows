@@ -9,6 +9,9 @@ use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -17,6 +20,10 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Shell::{
+    SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+    BROWSEINFOW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -110,15 +117,6 @@ pub fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         top,
         right,
         bottom,
-    }
-}
-
-pub fn inset(r: RECT, dx: i32, dy: i32) -> RECT {
-    RECT {
-        left: r.left + dx,
-        top: r.top + dy,
-        right: r.right - dx,
-        bottom: r.bottom - dy,
     }
 }
 
@@ -309,8 +307,17 @@ pub fn text_width(dc: HDC, text: &str, font: HFONT) -> i32 {
 // ---------------------------------------------------------------- logging
 
 static LOG: Mutex<Option<File>> = Mutex::new(None);
+const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 pub fn log_init(path: &Path) {
+    // Keep the log bounded: rename the old file once it grows past 2 MiB.
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > LOG_MAX_BYTES {
+            let old = path.with_extension("log.old");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(path, &old);
+        }
+    }
     if let Ok(file) = OpenOptions::new().create(true).append(true).open(path) {
         if let Ok(mut guard) = LOG.lock() {
             *guard = Some(file);
@@ -351,7 +358,8 @@ fn utc_system_time(ms: i64) -> SYSTEMTIME {
     SYSTEMTIME {
         wYear: year as u16,
         wMonth: month as u16,
-        wDayOfWeek: 0,
+        // 1970-01-01 was a Thursday, and wDayOfWeek counts Sunday as 0.
+        wDayOfWeek: (days + 4).rem_euclid(7) as u16,
         wDay: day as u16,
         wHour: (total_secs / 3600) as u16,
         wMinute: ((total_secs % 3600) / 60) as u16,
@@ -406,7 +414,8 @@ pub fn message_box(owner: HWND, title: &str, text: &str, flags: u32) -> i32 {
 }
 
 pub fn confirm(owner: HWND, title: &str, text: &str) -> bool {
-    message_box(owner, title, text, MB_YESNO | MB_ICONQUESTION) == IDYES
+    // Default to No so a stray Enter cannot confirm a destructive action.
+    message_box(owner, title, text, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES
 }
 
 pub fn open_file(
@@ -442,6 +451,47 @@ pub fn open_file(
     }
     let len = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
     Some(PathBuf::from(String::from_utf16_lossy(&buffer[..len])))
+}
+
+/// Native "browse for folder" picker. Returns `None` when the user cancels.
+pub fn pick_folder(owner: HWND, title: &str) -> Option<PathBuf> {
+    let com = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    let com_ok = com >= 0;
+    let title_w = wide(title);
+    let mut display_name = vec![0u16; 512];
+    let mut path = vec![0u16; 32_768];
+    let browse = BROWSEINFOW {
+        hwndOwner: owner,
+        pidlRoot: std::ptr::null_mut(),
+        pszDisplayName: display_name.as_mut_ptr(),
+        lpszTitle: title_w.as_ptr(),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        lpfn: None,
+        lParam: 0,
+        iImage: 0,
+    };
+    let pidl = unsafe { SHBrowseForFolderW(&browse) };
+    let result = if pidl.is_null() {
+        None
+    } else {
+        let ok = unsafe { SHGetPathFromIDListW(pidl, path.as_mut_ptr()) };
+        unsafe { CoTaskMemFree(pidl as *const c_void) };
+        if ok == 0 {
+            None
+        } else {
+            let len = path.iter().position(|c| *c == 0).unwrap_or(path.len());
+            let chosen = PathBuf::from(String::from_utf16_lossy(&path[..len]));
+            if chosen.as_os_str().is_empty() {
+                None
+            } else {
+                Some(chosen)
+            }
+        }
+    };
+    if com_ok {
+        unsafe { CoUninitialize() };
+    }
+    result
 }
 
 struct TextDialog {
@@ -606,7 +656,7 @@ pub fn text_inputs(owner: HWND, title: &str, fields: &[Field]) -> Option<Vec<Str
             hInstance: hinstance(),
             hIcon: std::ptr::null_mut(),
             hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
-            hbrBackground: 16 as isize as HBRUSH,
+            hbrBackground: 16_isize as HBRUSH,
             lpszMenuName: std::ptr::null(),
             lpszClassName: class_name.as_ptr(),
         };
@@ -662,12 +712,21 @@ pub fn text_inputs(owner: HWND, title: &str, fields: &[Field]) -> Option<Vec<Str
         EnableWindow(owner, FALSE);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
+        if let Some(edit) = state.edits.first() {
+            SetFocus(*edit);
+        }
     }
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
+    let mut quit_code: Option<usize> = None;
     loop {
         let r = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
-        if r <= 0 {
+        if r == 0 {
+            // Do not swallow WM_QUIT: the main loop would never see it.
+            quit_code = Some(msg.wParam);
+            break;
+        }
+        if r < 0 {
             break;
         }
         if unsafe { IsDialogMessageW(hwnd, &msg) } == 0 {
@@ -684,6 +743,9 @@ pub fn text_inputs(owner: HWND, title: &str, fields: &[Field]) -> Option<Vec<Str
     unsafe {
         EnableWindow(owner, TRUE);
         SetForegroundWindow(owner);
+        if let Some(code) = quit_code {
+            PostQuitMessage(code as i32);
+        }
     }
     if state.ok {
         Some(state.values.clone())
@@ -691,31 +753,3 @@ pub fn text_inputs(owner: HWND, title: &str, fields: &[Field]) -> Option<Vec<Str
         None
     }
 }
-
-pub fn center_on(owner: HWND, child: HWND) {
-    if owner.is_null() || child.is_null() {
-        return;
-    }
-    let mut o: RECT = unsafe { std::mem::zeroed() };
-    let mut c: RECT = unsafe { std::mem::zeroed() };
-    unsafe {
-        GetWindowRect(owner, &mut o);
-        GetWindowRect(child, &mut c);
-    }
-    let w = c.right - c.left;
-    let h = c.bottom - c.top;
-    let x = o.left + (o.right - o.left - w) / 2;
-    let y = o.top + (o.bottom - o.top - h) / 2;
-    unsafe {
-        SetWindowPos(
-            child,
-            std::ptr::null_mut(),
-            x,
-            y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-}
-

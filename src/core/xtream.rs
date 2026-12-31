@@ -8,14 +8,23 @@ pub fn normalize_host(raw: &str) -> String {
     if h.is_empty() {
         return h;
     }
-    if !h.starts_with("http://") && !h.starts_with("https://") {
+    let bytes = h.as_bytes();
+    let has_http = bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://");
+    let has_https = bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://");
+    if !has_http && !has_https {
         h = format!("http://{h}");
+    } else {
+        let scheme_len = if has_https { 8 } else { 7 };
+        let scheme = h[..scheme_len].to_ascii_lowercase();
+        h.replace_range(..scheme_len, &scheme);
     }
-    if let Some(idx) = h.find("player_api.php") {
+    // A pasted URL may include a query/fragment or the player_api.php path.
+    if let Some(idx) = h.find(['?', '#']) {
         h.truncate(idx);
-        if let Some(q) = h.find('?') {
-            h.truncate(q);
-        }
+    }
+    let lower = h.to_ascii_lowercase();
+    if let Some(idx) = lower.find("player_api.php") {
+        h.truncate(idx);
     }
     while h.ends_with('/') {
         h.pop();
@@ -62,7 +71,9 @@ pub fn live_url(host: &str, user: &str, pass: &str, stream_id: &str, ext: &str) 
         encode(user),
         encode(pass),
         encode(stream_id),
-        e
+        // `container_extension` comes from the server; encode it so a value
+        // containing `/`, `?` or `#` cannot change the request path.
+        encode(e)
     )
 }
 
@@ -70,10 +81,9 @@ pub fn is_active(player_api_json: &str) -> bool {
     let Ok(root) = json::parse(player_api_json) else {
         return false;
     };
-    let Some(Json::Obj(_)) = root.get("user_info") else {
+    let Some(info @ Json::Obj(_)) = root.get("user_info") else {
         return false;
     };
-    let info = root.get("user_info").unwrap();
     let status = json::field_str(info, "status");
     if !status.trim().is_empty() {
         return status.eq_ignore_ascii_case("Active") || status == "1";
@@ -122,6 +132,12 @@ pub fn parse_streams(
     let Some(items) = root.as_array() else {
         return out;
     };
+    // Category lookups happened once per stream on the whole category list;
+    // a large provider made that quadratic.
+    let mut by_id: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for (id, name) in categories {
+        by_id.entry(id.as_str()).or_insert(name.as_str());
+    }
     for item in items {
         let stream_id = json::field_str(item, "stream_id");
         if stream_id.is_empty() {
@@ -136,10 +152,9 @@ pub fn parse_streams(
             tvg_id = json::field_str(item, "tvg_id");
         }
         let cat_id = json::field_str(item, "category_id");
-        let group = categories
-            .iter()
-            .find(|(id, _)| *id == cat_id)
-            .map(|(_, name)| name.clone())
+        let group = by_id
+            .get(cat_id.as_str())
+            .map(|name| (*name).to_string())
             .unwrap_or_default();
         let ext = json::field_str(item, "container_extension");
         out.push(Channel {
@@ -184,6 +199,11 @@ mod tests {
             normalize_host("https://example.com/player_api.php?username=x"),
             "https://example.com"
         );
+        assert_eq!(normalize_host("HTTP://Example.com:8080/"), "http://Example.com:8080");
+        assert_eq!(
+            normalize_host("http://example.com:8080/?username=x#frag"),
+            "http://example.com:8080"
+        );
     }
 
     #[test]
@@ -199,6 +219,10 @@ mod tests {
         assert_eq!(
             live_url("host", "u", "p", "123", ""),
             "http://host/live/u/p/123.ts"
+        );
+        assert_eq!(
+            live_url("host", "u", "p", "123", "m3u8?x=/y"),
+            "http://host/live/u/p/123.m3u8%3Fx%3D%2Fy"
         );
     }
 

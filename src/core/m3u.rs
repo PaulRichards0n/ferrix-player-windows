@@ -39,7 +39,13 @@ pub fn parse(text: &str) -> Result<Vec<Channel>, String> {
         if let Some(p) = pending.take() {
             out.push(Channel {
                 tvg_id: p.tvg_id,
-                name: p.name,
+                // An #EXTINF line without a trailing comma (or with an empty
+                // display name) left the row blank; fall back to the URL.
+                name: if p.name.trim().is_empty() {
+                    name_from_url(line)
+                } else {
+                    p.name
+                },
                 logo: p.logo,
                 group: p.group,
                 url: line.to_string(),
@@ -115,47 +121,82 @@ impl Pending {
 }
 
 fn last_comma_outside_quotes(s: &str) -> Option<usize> {
-    let mut quoted = false;
+    let mut quote: Option<char> = None;
     let mut last = None;
     for (i, c) in s.char_indices() {
-        match c {
-            '"' => quoted = !quoted,
-            ',' if !quoted => last = Some(i),
-            _ => {}
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                ',' => last = Some(i),
+                _ => {}
+            },
         }
     }
     last
 }
 
-/// ASCII case-insensitive match that preserves byte offsets.
-fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return None;
-    }
-    (0..=h.len() - n.len()).find(|&i| {
-        h[i..i + n.len()]
-            .iter()
-            .zip(n.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    })
-}
-
 pub fn attr(header: &str, key: &str) -> String {
-    let double = format!("{key}=\"");
-    if let Some(idx) = find_ascii_ci(header, &double) {
-        let start = idx + double.len();
-        if let Some(end) = header[start..].find('"') {
-            return header[start..start + end].trim().to_string();
+    // Walk real `name=value` tokens instead of searching for `key="`. A plain
+    // substring search matched `logo="` inside `tvg-logo="` and `tvg-id="`
+    // inside `x-tvg-id="`, and could find `start=` inside another attribute's
+    // value.
+    let bytes = header.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let is_name_char =
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':');
+        if !is_name_char {
+            // Advance by a whole character so non-ASCII text stays valid UTF-8.
+            let c = header[i..].chars().next().unwrap_or(' ');
+            i += c.len_utf8();
+            continue;
         }
-        return String::new();
-    }
-    let single = format!("{key}='");
-    if let Some(idx) = find_ascii_ci(header, &single) {
-        let start = idx + single.len();
-        if let Some(end) = header[start..].find('\'') {
-            return header[start..start + end].trim().to_string();
+        let name_start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric()
+                || matches!(bytes[i], b'-' | b'_' | b'.' | b':'))
+        {
+            i += 1;
+        }
+        let name = &header[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+            let quote = bytes[i];
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let value = &header[start..i];
+            if i < bytes.len() {
+                i += 1;
+            }
+            Some(value)
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b',' {
+                i += 1;
+            }
+            if i > start {
+                Some(&header[start..i])
+            } else {
+                None
+            }
+        };
+        if name.eq_ignore_ascii_case(key) {
+            return value.unwrap_or("").trim().to_string();
         }
     }
     String::new()
@@ -211,5 +252,41 @@ mod tests {
         let channels = parse(text).unwrap();
         assert_eq!(channels[0].group, "News, UK");
         assert_eq!(channels[0].name, "The Name");
+    }
+
+    #[test]
+    fn extinf_without_a_display_name_falls_back_to_the_url() {
+        let text = "#EXTINF:-1 tvg-id=\"id1\"\nhttp://example.com/stream/one.ts\n\
+                    #EXTINF:-1,\nhttp://example.com/two.ts\n";
+        let channels = parse(text).unwrap();
+        assert_eq!(channels[0].name, "one.ts");
+        assert_eq!(channels[0].tvg_id, "id1");
+        assert_eq!(channels[1].name, "two.ts");
+    }
+
+    #[test]
+    fn attributes_do_not_match_as_substrings() {
+        let text = "#EXTINF:-1 data-tvg-id=\"wrong\" x-group-title=\"Bad\" logo=\"http://x/plain.png\",Name\nhttp://x";
+        let channels = parse(text).unwrap();
+        assert_eq!(channels[0].tvg_id, "");
+        assert_eq!(channels[0].group, "");
+        assert_eq!(channels[0].logo, "http://x/plain.png");
+    }
+
+    #[test]
+    fn single_quoted_group_with_comma_keeps_the_display_name() {
+        let text = "#EXTINF:-1 group-title='News, UK',The Name\nhttp://x";
+        let channels = parse(text).unwrap();
+        assert_eq!(channels[0].group, "News, UK");
+        assert_eq!(channels[0].name, "The Name");
+    }
+
+    #[test]
+    fn unquoted_attribute_values_are_accepted() {
+        let text = "#EXTINF:-1 tvg-id=id1 group-title=Sport,Name\nhttp://x";
+        let channels = parse(text).unwrap();
+        assert_eq!(channels[0].tvg_id, "id1");
+        assert_eq!(channels[0].group, "Sport");
+        assert_eq!(channels[0].name, "Name");
     }
 }

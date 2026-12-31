@@ -2,7 +2,9 @@
 //! and the XMLTV cache, stored as small JSON files in the app data directory.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as FmtWrite;
 use std::fs;
+use std::io::{BufWriter, Write as IoWrite};
 use std::path::{Path, PathBuf};
 
 use crate::core::json::{self, Json};
@@ -27,6 +29,8 @@ pub struct Store {
     /// Browse panel widths in logical pixels; 0 means "use the default".
     pub groups_width: i32,
     pub preview_width: i32,
+    /// Folder whose media files are shown in the Local files group.
+    pub local_dir: String,
     last_error: Option<String>,
 }
 
@@ -46,6 +50,7 @@ impl Store {
             preview_muted: true,
             groups_width: 0,
             preview_width: 0,
+            local_dir: String::new(),
             last_error: None,
         };
         store.load();
@@ -64,10 +69,24 @@ impl Store {
         self.data_dir.join("cache")
     }
 
-    pub fn take_error(&mut self) -> Option<String> {        self.last_error.take()
+    pub fn take_error(&mut self) -> Option<String> {
+        self.last_error.take()
     }
 
     pub fn load(&mut self) {
+        self.sources.clear();
+        self.channels.clear();
+        self.favourites.clear();
+        self.epg_url.clear();
+        self.player_mode = PLAYER_EMBEDDED.to_string();
+        self.vlc_path.clear();
+        self.epg_stamp = 0;
+        self.last_source.clear();
+        self.preview_muted = true;
+        self.groups_width = 0;
+        self.preview_width = 0;
+        self.local_dir.clear();
+        self.last_error = None;
         let path = self.path();
         let Ok(bytes) = fs::read(&path) else {
             return;
@@ -76,7 +95,18 @@ impl Store {
         let root = match json::parse(&text) {
             Ok(v) => v,
             Err(e) => {
-                self.last_error = Some(format!("Could not read state: {e}"));
+                // Keep the unreadable file: the next save would otherwise
+                // replace it with an empty store and lose every source.
+                let backup = path.with_extension("json.corrupt");
+                let saved = fs::copy(&path, &backup).is_ok();
+                self.last_error = Some(if saved {
+                    format!(
+                        "Could not read state: {e} (kept a copy as {})",
+                        backup.display()
+                    )
+                } else {
+                    format!("Could not read state: {e}")
+                });
                 return;
             }
         };
@@ -145,6 +175,7 @@ impl Store {
             .unwrap_or(true);
         self.groups_width = json::field_i64(&root, "groups_w") as i32;
         self.preview_width = json::field_i64(&root, "preview_w") as i32;
+        self.local_dir = json::field_str(&root, "local_dir");
     }
 
     pub fn save(&mut self) -> Result<(), String> {
@@ -213,6 +244,7 @@ impl Store {
             ("preview_mute", Json::Bool(self.preview_muted)),
             ("groups_w", Json::Num(self.groups_width as f64)),
             ("preview_w", Json::Num(self.preview_width as f64)),
+            ("local_dir", Json::str(&self.local_dir)),
         ]);
         write_atomic(&self.path(), &json::stringify(&root))
     }
@@ -287,8 +319,9 @@ impl Store {
         fs::create_dir_all(&self.data_dir)
             .map_err(|e| format!("Cannot create {}: {e}", self.data_dir.display()))?;
         let path = self.xtream_logins_path();
-        fs::write(&path, self.xtream_logins_text_with(attempt))
-            .map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+        // Atomic replace: a crash mid-write must not truncate the only copy of
+        // the saved login details.
+        write_atomic(&path, &self.xtream_logins_text_with(attempt))?;
         Ok(path)
     }
 
@@ -349,59 +382,194 @@ impl Store {
     }
 
     pub fn save_epg_cache(&self, programmes: &[Programme]) -> Result<(), String> {
-        fs::create_dir_all(&self.data_dir)
-            .map_err(|e| format!("Cannot create data directory: {e}"))?;
-        let items = programmes
-            .iter()
-            .map(|p| {
-                Json::obj(vec![
-                    ("c", Json::str(&p.channel_id)),
-                    ("t", Json::str(&p.title)),
-                    ("d", Json::str(&p.description)),
-                    ("s", Json::Num(p.start as f64)),
-                    ("e", Json::Num(p.stop as f64)),
-                ])
-            })
-            .collect();
-        write_atomic(&self.epg_cache_path(), &json::stringify(&Json::Arr(items)))
+        save_epg_cache_at(&self.data_dir, programmes)
     }
 
     pub fn load_epg_cache(&self) -> Vec<Programme> {
-        let Ok(bytes) = fs::read(self.epg_cache_path()) else {
-            return Vec::new();
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        let Ok(root) = json::parse(&text) else {
-            return Vec::new();
-        };
-        let Some(items) = root.as_array() else {
-            return Vec::new();
-        };
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            out.push(Programme {
-                channel_id: json::field_str(item, "c"),
-                title: json::field_str(item, "t"),
-                description: json::field_str(item, "d"),
-                start: json::field_i64(item, "s"),
-                stop: json::field_i64(item, "e"),
-            });
-        }
-        out
+        load_epg_cache_at(&self.data_dir)
     }
 
     pub fn epg_is_fresh(&self) -> bool {
-        self.epg_stamp > 0 && crate::core::now_ms() - self.epg_stamp < EPG_TTL_MS
+        // A timestamp in the future (clock moved backwards, or a damaged
+        // store) must not make the guide look fresh forever.
+        let elapsed = crate::core::now_ms() - self.epg_stamp;
+        self.epg_stamp > 0 && (0..EPG_TTL_MS).contains(&elapsed)
     }
+}
+
+fn programme_from_json(item: &Json) -> Programme {
+    Programme {
+        channel_id: json::field_str(item, "c"),
+        title: json::field_str(item, "t"),
+        description: json::field_str(item, "d"),
+        start: json::field_i64(item, "s"),
+        stop: json::field_i64(item, "e"),
+    }
+}
+
+/// Stream the guide cache to disk instead of first building a giant JSON tree
+/// and one giant String (large guides are tens of megabytes).
+pub fn save_epg_cache_at(data_dir: &Path, programmes: &[Programme]) -> Result<(), String> {
+    fs::create_dir_all(data_dir).map_err(|e| format!("Cannot create data directory: {e}"))?;
+    let path = data_dir.join("epg_cache.json");
+    let tmp = path.with_extension("json.tmp");
+    let result = (|| -> Result<(), String> {
+        let file = fs::File::create(&tmp)
+            .map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
+        let mut writer = BufWriter::new(file);
+        let write_err = |e: std::io::Error| format!("Cannot write {}: {e}", tmp.display());
+        writer.write_all(b"[").map_err(write_err)?;
+        let mut item = String::new();
+        for (index, p) in programmes.iter().enumerate() {
+            if index > 0 {
+                writer.write_all(b",").map_err(write_err)?;
+            }
+            item.clear();
+            item.push_str("{\"c\":");
+            json::push_escaped(&mut item, &p.channel_id);
+            item.push_str(",\"t\":");
+            json::push_escaped(&mut item, &p.title);
+            item.push_str(",\"d\":");
+            json::push_escaped(&mut item, &p.description);
+            let _ = write!(item, ",\"s\":{},\"e\":{}}}", p.start, p.stop);
+            writer.write_all(item.as_bytes()).map_err(write_err)?;
+        }
+        writer.write_all(b"]").map_err(write_err)?;
+        writer.flush().map_err(write_err)?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => replace_file(&tmp, &path),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Read the guide cache one programme object at a time, so a huge cache does
+/// not need a full JSON tree in memory. A truncated tail keeps the entries
+/// before the damage.
+pub fn load_epg_cache_at(data_dir: &Path) -> Vec<Programme> {
+    let path = data_dir.join("epg_cache.json");
+    let Ok(bytes) = fs::read(&path) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'[' {
+        return out;
+    }
+    i += 1;
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b']' => break,
+            b',' => {
+                i += 1;
+                continue;
+            }
+            b'{' => {
+                let start = i;
+                let mut depth = 0i32;
+                let mut in_string = false;
+                let mut escaped = false;
+                let mut closed = false;
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    if in_string {
+                        if escaped {
+                            escaped = false;
+                        } else if c == b'\\' {
+                            escaped = true;
+                        } else if c == b'"' {
+                            in_string = false;
+                        }
+                    } else {
+                        match c {
+                            b'"' => in_string = true,
+                            b'{' => depth += 1,
+                            b'}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    i += 1;
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    break;
+                }
+                if let Ok(item) = json::parse(&text[start..i]) {
+                    out.push(programme_from_json(&item));
+                }
+            }
+            _ => break,
+        }
+    }
+    out
 }
 
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, text.as_bytes()).map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    replace_file(&tmp, path).inspect_err(|_| {
+        // The old file is still intact; only the scratch copy is discarded.
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+/// Replace `dest` with `tmp` in a single step.
+///
+/// Deleting the destination first and then renaming left a window where the
+/// settings or the guide cache did not exist at all, and a failed rename lost
+/// them for good. `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` swaps the
+/// files atomically, so an interrupted write keeps the previous version.
+#[cfg(windows)]
+fn replace_file(tmp: &Path, dest: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let wide = |path: &Path| -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let (from, to) = (wide(tmp), wide(dest));
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
+        let code = unsafe { GetLastError() };
+        return Err(format!(
+            "Cannot replace {} (Windows error {code})",
+            dest.display()
+        ));
     }
-    fs::rename(&tmp, path).map_err(|e| format!("Cannot replace {}: {e}", path.display()))
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file(tmp: &Path, dest: &Path) -> Result<(), String> {
+    fs::rename(tmp, dest).map_err(|e| format!("Cannot replace {}: {e}", dest.display()))
 }
 
 #[cfg(test)]
@@ -450,6 +618,7 @@ mod tests {
         store.last_source = "src1".into();
         store.groups_width = 210;
         store.preview_width = 430;
+        store.local_dir = "C:\\Movies".into();
         store.preview_muted = false;
         let first = store.channels("src1")[0].clone();
         assert!(store.toggle_favourite("src1", &first));
@@ -466,6 +635,7 @@ mod tests {
         assert_eq!(loaded.last_source, "src1");
         assert_eq!(loaded.groups_width, 210);
         assert_eq!(loaded.preview_width, 430);
+        assert_eq!(loaded.local_dir, "C:\\Movies");
         assert!(!loaded.preview_muted);
 
         loaded.remove_source("src1");
@@ -558,6 +728,99 @@ mod tests {
         store.save_epg_cache(&programmes).unwrap();
         let loaded = store.load_epg_cache();
         assert_eq!(loaded, programmes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_over_an_existing_file_replaces_it() {
+        let dir = temp_dir("replace");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.json");
+        write_atomic(&path, "{\"v\":1}").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"v\":1}");
+        // The second write has to overwrite the first one in place.
+        write_atomic(&path, "{\"v\":2}").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"v\":2}");
+        // No scratch file is left behind, and a stale one does not block a save.
+        assert!(!dir.join("store.json.tmp").exists());
+        fs::write(dir.join("store.json.tmp"), "stale").unwrap();
+        write_atomic(&path, "{\"v\":3}").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"v\":3}");
+        assert!(!dir.join("store.json.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_replace_keeps_the_previous_file() {
+        let dir = temp_dir("replace-fail");
+        fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("store.json");
+        fs::write(&good, "{\"v\":1}").unwrap();
+        // Replacing a directory with a file cannot succeed.
+        let blocked = dir.join("blocked.json");
+        fs::create_dir_all(&blocked).unwrap();
+        assert!(write_atomic(&blocked, "{\"v\":2}").is_err());
+        // The real settings file is untouched and no scratch file survives.
+        assert_eq!(fs::read_to_string(&good).unwrap(), "{\"v\":1}");
+        assert!(!blocked.with_extension("json.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_state_is_backed_up_before_it_can_be_overwritten() {
+        let dir = temp_dir("corrupt");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.json");
+        fs::write(&path, "{ this is not json").unwrap();
+        let mut store = Store::new(&dir);
+        let error = store.take_error().expect("load error should be reported");
+        assert!(error.contains("Could not read state"));
+        let backup = dir.join("store.json.corrupt");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{ this is not json");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_guide_cache_keeps_the_entries_before_the_damage() {
+        let dir = temp_dir("epg-truncated");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("epg_cache.json"),
+            r#"[{"c":"a","t":"Title \"quoted\"","d":"Desc","s":1,"e":2},{"c":"b","t":"Broken"#,
+        )
+        .unwrap();
+        let loaded = Store::new(&dir).load_epg_cache();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].channel_id, "a");
+        assert_eq!(loaded[0].title, "Title \"quoted\"");
+        assert_eq!(loaded[0].start, 1);
+        assert_eq!(loaded[0].stop, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_future_guide_timestamp_is_not_fresh() {
+        let dir = temp_dir("epg-future");
+        let mut store = Store::new(&dir);
+        store.epg_stamp = crate::core::now_ms() + 60_000;
+        assert!(!store.epg_is_fresh());
+        store.epg_stamp = crate::core::now_ms();
+        assert!(store.epg_is_fresh());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guide_cache_writes_special_characters_escaped() {
+        let dir = temp_dir("epg-escape");
+        let programmes = vec![Programme {
+            channel_id: "c\"1".into(),
+            title: "Line1\nLine2 \\ \u{00e9}".into(),
+            description: "\u{0001}control".into(),
+            start: 1,
+            stop: 2,
+        }];
+        save_epg_cache_at(&dir, &programmes).unwrap();
+        assert_eq!(load_epg_cache_at(&dir), programmes);
         let _ = fs::remove_dir_all(&dir);
     }
 }

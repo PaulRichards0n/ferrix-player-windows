@@ -92,6 +92,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             with_app(hwnd, |app| app.on_key(w as u32));
             0
         }
+        WM_CHAR => {
+            with_app(hwnd, |app| app.on_char(w as u32));
+            0
+        }
         WM_TIMER => {
             with_app(hwnd, |app| app.on_tick());
             0

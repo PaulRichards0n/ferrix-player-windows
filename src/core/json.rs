@@ -92,38 +92,41 @@ pub fn field_i64(value: &Json, key: &str) -> i64 {
     value.get(key).and_then(Json::as_i64).unwrap_or(0)
 }
 
+/// Nesting limit for parsed documents. Nothing the app reads (settings, Xtream
+/// responses, the guide cache) comes close to this, but an unbounded recursion
+/// let a hostile or broken server crash the process with a stack overflow.
+const MAX_DEPTH: usize = 128;
+
 struct Parser<'a> {
-    chars: Vec<char>,
+    text: &'a str,
     pos: usize,
-    _source: &'a str,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(text: &'a str) -> Parser<'a> {
         Parser {
-            chars: text.chars().collect(),
+            text,
             pos: 0,
-            _source: text,
+            depth: 0,
         }
     }
 
     fn error(&self, message: &str) -> String {
-        let consumed = self.chars[..self.pos.min(self.chars.len())]
-            .iter()
-            .collect::<String>();
+        let consumed = &self.text[..self.pos.min(self.text.len())];
         let line = consumed.matches('\n').count() + 1;
         let col = consumed.rsplit('\n').next().map(|s| s.chars().count()).unwrap_or(0) + 1;
         format!("JSON error at line {line}, column {col}: {message}")
     }
 
     fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
+        self.text[self.pos..].chars().next()
     }
 
     fn bump(&mut self) -> Option<char> {
         let c = self.peek();
-        if c.is_some() {
-            self.pos += 1;
+        if let Some(c) = c {
+            self.pos += c.len_utf8();
         }
         c
     }
@@ -131,7 +134,7 @@ impl<'a> Parser<'a> {
     fn skip_ws(&mut self) {
         while let Some(c) = self.peek() {
             if c.is_whitespace() {
-                self.pos += 1;
+                self.pos += c.len_utf8();
             } else {
                 break;
             }
@@ -148,6 +151,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.error("JSON nesting is too deep"));
+        }
+        self.depth += 1;
+        let result = self.parse_value_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_value_inner(&mut self) -> Result<Json, String> {
         self.skip_ws();
         match self.peek() {
             None => Err(self.error("unexpected end of input")),
@@ -186,7 +199,7 @@ impl<'a> Parser<'a> {
         let mut entries = Vec::new();
         self.skip_ws();
         if self.peek() == Some('}') {
-            self.pos += 1;
+            self.bump();
             return Ok(Json::Obj(entries));
         }
         loop {
@@ -214,7 +227,7 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(']') {
-            self.pos += 1;
+            self.bump();
             return Ok(Json::Arr(items));
         }
         loop {
@@ -250,7 +263,7 @@ impl<'a> Parser<'a> {
                         let first = self.parse_hex4()?;
                         let ch = if (0xd800..=0xdbff).contains(&first) {
                             if self.peek() == Some('\\') {
-                                self.pos += 1;
+                                self.bump();
                             }
                             if self.bump() != Some('u') {
                                 return Err(self.error("invalid unicode surrogate pair"));
@@ -300,44 +313,44 @@ impl<'a> Parser<'a> {
     fn parse_number(&mut self) -> Result<Json, String> {
         let start = self.pos;
         if self.peek() == Some('-') {
-            self.pos += 1;
+            self.bump();
         }
         // JSON forbids leading zeroes ("01"), so consume exactly one 0.
         if self.peek() == Some('0') {
-            self.pos += 1;
+            self.bump();
         } else {
             let digits_start = self.pos;
             while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
-                self.pos += 1;
+                self.bump();
             }
             if self.pos == digits_start {
                 return Err(self.error("invalid number"));
             }
         }
         if self.peek() == Some('.') {
-            self.pos += 1;
+            self.bump();
             let frac_start = self.pos;
             while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
-                self.pos += 1;
+                self.bump();
             }
             if self.pos == frac_start {
                 return Err(self.error("invalid number fraction"));
             }
         }
         if matches!(self.peek(), Some('e') | Some('E')) {
-            self.pos += 1;
+            self.bump();
             if matches!(self.peek(), Some('+') | Some('-')) {
-                self.pos += 1;
+                self.bump();
             }
             let exp_start = self.pos;
             while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
-                self.pos += 1;
+                self.bump();
             }
             if self.pos == exp_start {
                 return Err(self.error("invalid number exponent"));
             }
         }
-        let text: String = self.chars[start..self.pos].iter().collect();
+        let text = &self.text[start..self.pos];
         text.parse::<f64>()
             .map(Json::Num)
             .map_err(|_| self.error("invalid number"))
@@ -346,7 +359,7 @@ impl<'a> Parser<'a> {
     fn parse_document(&mut self) -> Result<Json, String> {
         let value = self.parse_value()?;
         self.skip_ws();
-        if self.pos != self.chars.len() {
+        if self.pos != self.text.len() {
             return Err(self.error("trailing characters after JSON value"));
         }
         Ok(value)
@@ -354,11 +367,15 @@ impl<'a> Parser<'a> {
 }
 
 pub fn parse(text: &str) -> Result<Json, String> {
+    // A UTF-8 BOM can come from an external editor or a Windows tool; it is
+    // not part of the JSON text itself.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut parser = Parser::new(text);
     parser.parse_document()
 }
 
-fn escape_into(out: &mut String, s: &str) {
+/// Append `s` as a quoted, escaped JSON string.
+pub fn push_escaped(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -374,6 +391,10 @@ fn escape_into(out: &mut String, s: &str) {
         }
     }
     out.push('"');
+}
+
+fn escape_into(out: &mut String, s: &str) {
+    push_escaped(out, s);
 }
 
 pub fn stringify(value: &Json) -> String {
@@ -463,6 +484,15 @@ mod tests {
         assert!(parse("\"unterminated").is_err());
         assert!(parse("01").is_err());
         assert!(parse("{\"a\":1} trailing").is_err());
+    }
+
+    #[test]
+    fn rejects_absurd_nesting_instead_of_overflowing() {
+        let deep = format!("{}{}", "[".repeat(5_000), "]".repeat(5_000));
+        assert!(parse(&deep).is_err());
+        // Ordinary documents, including the guide cache, stay well inside the limit.
+        let fine = format!("{}{}", "[".repeat(MAX_DEPTH - 2), "]".repeat(MAX_DEPTH - 2));
+        assert!(parse(&fine).is_ok());
     }
 
     #[test]

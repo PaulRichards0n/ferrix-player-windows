@@ -6,18 +6,18 @@
 
 use crate::core::{civil_to_epoch_ms, Programme};
 
-pub const MAX_PROGRAMMES: usize = 40_000;
+/// Safety ceiling for a guide. Real multi-day guides for a few thousand
+/// channels easily exceed 40,000 entries; the old value silently cut them off.
+pub const MAX_PROGRAMMES: usize = 500_000;
 
 pub fn parse(text: &str) -> Result<Vec<Programme>, String> {
-    let upper = text.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut search_from = 0usize;
 
     while out.len() < MAX_PROGRAMMES {
-        let Some(rel) = upper[search_from..].find("<programme") else {
+        let Some(start) = find_tag_start(text, "programme", search_from) else {
             break;
         };
-        let start = search_from + rel;
         let Some(tag_end_rel) = find_tag_end(&text[start..]) else {
             break;
         };
@@ -25,8 +25,7 @@ pub fn parse(text: &str) -> Result<Vec<Programme>, String> {
         let attrs = &text[start + "<programme".len()..tag_end];
         let after_tag = tag_end + 1;
 
-        let end = upper[after_tag..]
-            .find("</programme>")
+        let end = find_ascii_ci_outside_cdata(&text[after_tag..], "</programme>")
             .map(|r| after_tag + r)
             .unwrap_or(text.len());
         let block = &text[after_tag..end];
@@ -78,13 +77,18 @@ pub fn parse_time(raw: &str) -> i64 {
     if let Some(space) = s.find(' ') {
         digits = s[..space].trim();
         let zone = s[space + 1..].trim();
+        // Work on bytes: slicing the zone by index panicked when a malformed
+        // guide put a multi-byte character inside the offset.
         let bytes = zone.as_bytes();
-        if bytes.len() >= 5 && (bytes[0] == b'+' || bytes[0] == b'-') {
-            if let (Ok(hh), Ok(mm)) = (zone[1..3].parse::<i64>(), zone[3..5].parse::<i64>()) {
-                offset_minutes = hh * 60 + mm;
-                if bytes[0] == b'-' {
-                    offset_minutes = -offset_minutes;
-                }
+        if bytes.len() >= 5
+            && (bytes[0] == b'+' || bytes[0] == b'-')
+            && bytes[1..5].iter().all(u8::is_ascii_digit)
+        {
+            let hh = (bytes[1] - b'0') as i64 * 10 + (bytes[2] - b'0') as i64;
+            let mm = (bytes[3] - b'0') as i64 * 10 + (bytes[4] - b'0') as i64;
+            offset_minutes = hh * 60 + mm;
+            if bytes[0] == b'-' {
+                offset_minutes = -offset_minutes;
             }
         }
     }
@@ -121,29 +125,79 @@ fn find_tag_end(s: &str) -> Option<usize> {
 }
 
 fn attr(tag: &str, key: &str) -> String {
-    let needle = format!("{key}=");
-    let Some(idx) = find_ascii_ci(tag, &needle) else {
-        return String::new();
-    };
-    let rest = &tag[idx + needle.len()..];
-    let rest = rest.trim_start();
-    let mut chars = rest.chars();
-    let quote = match chars.next() {
-        Some('"') => '"',
-        Some('\'') => '\'',
-        _ => return String::new(),
-    };
-    let body = &rest[1..];
-    match body.find(quote) {
-        Some(end) => decode_entities(&body[..end]).trim().to_string(),
-        None => String::new(),
+    // Parse real XML attribute tokens: searching for `start=` matched inside
+    // `data-start="..."` and inside other attributes' quoted values.
+    let bytes = tag.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')) {
+            let c = tag[i..].chars().next().unwrap_or(' ');
+            i += c.len_utf8();
+            continue;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b'.' | b':'))
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+            let quote = bytes[i];
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let value = &tag[start..i];
+            if i < bytes.len() {
+                i += 1;
+            }
+            value
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            &tag[start..i]
+        };
+        if name.eq_ignore_ascii_case(key) {
+            return decode_entities(value).trim().to_string();
+        }
     }
+    String::new()
+}
+
+fn find_tag_start(text: &str, name: &str, from: usize) -> Option<usize> {
+    let needle = format!("<{name}");
+    let mut pos = from;
+    while pos < text.len() {
+        let rel = find_ascii_ci_outside_cdata(&text[pos..], &needle)?;
+        let idx = pos + rel;
+        let after = idx + needle.len();
+        match text.as_bytes().get(after) {
+            Some(b) if b.is_ascii_whitespace() || *b == b'>' || *b == b'/' => return Some(idx),
+            Some(_) => pos = after,
+            None => return None,
+        }
+    }
+    None
 }
 
 fn extract_element(block: &str, name: &str) -> String {
-    let open = format!("<{name}");
     let close = format!("</{name}>");
-    let Some(open_idx) = find_ascii_ci(block, &open) else {
+    let Some(open_idx) = find_tag_start(block, name, 0) else {
         return String::new();
     };
     let Some(tag_end_rel) = find_tag_end(&block[open_idx..]) else {
@@ -153,7 +207,7 @@ fn extract_element(block: &str, name: &str) -> String {
     if content_start > block.len() {
         return String::new();
     }
-    let inner = match find_ascii_ci(&block[content_start..], &close) {
+    let inner = match find_ascii_ci_outside_cdata(&block[content_start..], &close) {
         Some(close_rel) => &block[content_start..content_start + close_rel],
         // Tolerate a guide truncated in the middle of a title.
         None => &block[content_start..],
@@ -200,6 +254,31 @@ fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
             .zip(n.iter())
             .all(|(a, b)| a.eq_ignore_ascii_case(b))
     })
+}
+
+/// Like [`find_ascii_ci`], but ignores matches inside `<![CDATA[ ... ]]>`:
+/// a description may literally contain the text `<programme` or `<title>`.
+fn find_ascii_ci_outside_cdata(haystack: &str, needle: &str) -> Option<usize> {
+    let mut pos = 0usize;
+    loop {
+        let candidate = find_ascii_ci(&haystack[pos..], needle).map(|rel| pos + rel)?;
+        // Only look for a CDATA opener *before* the candidate: scanning the
+        // whole rest of the guide here made parsing quadratic on large files.
+        let cdata = haystack[pos..candidate]
+            .find("<![CDATA[")
+            .map(|rel| pos + rel);
+        if let Some(c) = cdata {
+            let after = &haystack[c + "<![CDATA[".len()..];
+            match after.find("]]>") {
+                Some(end) => {
+                    pos = c + "<![CDATA[".len() + end + 3;
+                    continue;
+                }
+                None => return None,
+            }
+        }
+        return Some(candidate);
+    }
 }
 
 fn strip_tags(s: &str) -> String {
@@ -301,6 +380,18 @@ mod tests {
     }
 
     #[test]
+    fn malformed_time_zones_do_not_panic() {
+        // A multi-byte character inside the offset used to panic on slicing.
+        // None of these offsets are usable, so the time is read as UTC.
+        let one_am = 3_600_000;
+        assert_eq!(parse_time("19700101010000 +1\u{e9}2"), one_am);
+        assert_eq!(parse_time("19700101010000 +01"), one_am);
+        assert_eq!(parse_time("19700101010000 \u{2212}0100"), one_am);
+        // A valid offset followed by junk is still applied.
+        assert_eq!(parse_time("19700101010000 +0100\u{e9}"), 0);
+    }
+
+    #[test]
     fn keeps_truncated_documents() {
         let truncated = r#"<tv><programme start="20231108120000" stop="20231108130000" channel="x"><title>Broken"#;
         let progs = parse(truncated).unwrap();
@@ -316,5 +407,38 @@ mod tests {
     #[test]
     fn decodes_numeric_entities() {
         assert_eq!(decode_entities("A &#65; &#x42; &amp;"), "A A B &");
+    }
+
+    #[test]
+    fn does_not_confuse_similar_tags_or_attributes() {
+        let guide = r#"<tv>
+          <programmes><title>Not a programme</title></programmes>
+          <programme data-start="20231108120000 +0100" start="20231108130000 +0100" stop="20231108140000 +0100" channel="bbc1">
+            <desc><![CDATA[a <title>fake</title> description]]></desc>
+            <title>Real Title</title>
+          </programme>
+        </tv>"#;
+        let progs = parse(guide).unwrap();
+        assert_eq!(progs.len(), 1);
+        assert_eq!(progs[0].title, "Real Title");
+        assert_eq!(progs[0].start, civil_to_epoch_ms(2023, 11, 8, 12, 0, 0, 0));
+        assert_eq!(progs[0].channel_id, "bbc1");
+    }
+
+    #[test]
+    fn cdata_in_a_description_does_not_start_a_programme() {
+        let guide = r#"<tv>
+          <programme start="20231108120000" stop="20231108130000" channel="x">
+            <title>First</title>
+            <desc><![CDATA[<programme start="x"> not real]]></desc>
+          </programme>
+          <programme start="20231108130000" stop="20231108140000" channel="x">
+            <title>Second</title>
+          </programme>
+        </tv>"#;
+        let progs = parse(guide).unwrap();
+        assert_eq!(progs.len(), 2);
+        assert_eq!(progs[0].title, "First");
+        assert_eq!(progs[1].title, "Second");
     }
 }

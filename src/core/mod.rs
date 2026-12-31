@@ -5,7 +5,10 @@
 
 pub mod epg;
 pub mod json;
+pub mod local;
+pub mod logo;
 pub mod m3u;
+pub mod search;
 pub mod store;
 pub mod xmltv;
 pub mod xtream;

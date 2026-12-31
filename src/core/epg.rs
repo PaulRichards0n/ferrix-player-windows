@@ -52,6 +52,8 @@ impl Epg {
         self.size == 0
     }
 
+    /// Programmes for a channel: the XMLTV id first, then the channel name.
+    /// Returns an empty slice when neither matches.
     pub fn for_channel(&self, channel: &Channel) -> &[Programme] {
         let mut key = norm(&channel.tvg_id);
         if let Some(list) = self.by_channel.get(&key) {
@@ -65,7 +67,6 @@ impl Epg {
                 return list;
             }
         }
-        // The name normalisation is the slug fallback.
         &[]
     }
 
@@ -110,8 +111,8 @@ impl Epg {
 
 pub fn norm(s: &str) -> String {
     s.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
         .collect()
 }
 
@@ -179,5 +180,13 @@ mod tests {
         let list = epg.programmes(&c);
         assert_eq!(list[0].title, "A");
         assert_eq!(list[1].title, "B");
+    }
+
+    #[test]
+    fn normalises_non_ascii_names() {
+        let mut epg = Epg::new();
+        epg.add_all(vec![prog("Café TV", "Show", 0, 100)]);
+        let c = ch("", "CAFÉ-Tv");
+        assert_eq!(epg.current(&c, 50).unwrap().title, "Show");
     }
 }
